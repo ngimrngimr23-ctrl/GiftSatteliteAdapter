@@ -3,7 +3,7 @@ import logging
 import statistics
 import threading
 
-from api_client import ApiError, HISTORY_PAGE_SIZE
+from api_client import ApiError, HISTORY_PAGE_SIZE, gone_markets
 from model_picker import (count_eligible, check_pump, has_suspect_chars, parse_sold_at,
                           pick_candidates, trim_to_limit)
 
@@ -211,13 +211,16 @@ def _probe_model_floors(client, collection: str, known: dict, account, catalog: 
         names = names[:account.probe_limit]
     log.info("[%s] доуточняю цены %d моделей по %d маркет(ам)", collection, len(names), len(MARKETS[:max(1, account.probe_markets)]))
 
-    primary = MARKETS[:max(1, account.probe_markets)]
+    # маркет, убранный сервисом, не должен занимать место среди основных:
+    # иначе при probe_markets=2 реально опрашивался бы один маркет
+    live = [m for m in MARKETS if m not in gone_markets()] or MARKETS
+    primary = live[:max(1, account.probe_markets)]
     # Маркеты, до которых обычный проход не доходит. Модель, выставленная только
     # на них, раньше просто исчезала: цены нет — значит нет и строки в отчёте,
     # и понять, что модель вообще существует, было невозможно. Редкие дорогие
     # модели попадают сюда чаще прочих — их и продают редко, и лежат они не на
     # всех площадках сразу.
-    fallback = [m for m in MARKETS if m not in primary]
+    fallback = [m for m in live if m not in primary]
 
     def floor_on(market: str, model: str):
         try:

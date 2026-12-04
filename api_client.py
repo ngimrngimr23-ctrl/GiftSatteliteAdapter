@@ -28,6 +28,22 @@ THROTTLE_RECOVER_AFTER = 120.0  # столько секунд без 429, пре
 THROTTLE_RECOVER_EVERY = 60.0   # и не чаще раза в минуту
 HISTORY_PAGE_SIZE = 20  # жёсткий потолок pageSize у POST /history/:collection
 
+# Сервис может убрать маркет целиком: тогда /search/<маркет>/... отвечает
+# 404 «Route ... not found» на любую коллекцию. Раньше это шло ошибкой на
+# каждый заказ, и пересмотр не трогал состав ни одного из них (любая ошибка =
+# «состав не трогаю»). Теперь такой маркет считается пустым и пропускается
+# без запроса; раз в MARKET_GONE_RETRY проверяем, не вернулся ли он.
+MARKET_GONE_RETRY = 6 * 3600
+_GONE_MARKETS: dict = {}  # маркет -> когда сервис сказал, что его нет
+_GONE_LOCK = threading.Lock()
+
+
+def gone_markets() -> list:
+    """Маркеты, которые сервис сейчас не обслуживает (для /status и отчётов)."""
+    now = time.time()
+    with _GONE_LOCK:
+        return sorted(m for m, ts in _GONE_MARKETS.items() if now - ts < MARKET_GONE_RETRY)
+
 
 def _short_error(resp) -> str:
     """
@@ -170,9 +186,23 @@ class GiftApiClient:
             params["backdrops"] = ",".join(backdrops)
         if number:
             params["number"] = number
+        if market in gone_markets():
+            return []
         collection_enc = quote(collection, safe="")
         path = f"/search/{market}/{collection_enc}"
-        return self._request("GET", path, params=params)
+        try:
+            return self._request("GET", path, params=params)
+        except ApiError as e:
+            text = str(e)
+            if "-> 404" in text and "Route" in text and f"/search/{market}/" in text:
+                with _GONE_LOCK:
+                    first = market not in _GONE_MARKETS
+                    _GONE_MARKETS[market] = time.time()
+                if first:
+                    log.warning("маркет %s сервис больше не обслуживает (404 Route not found) — "
+                                "пропускаю его, перепроверю через %dч", market, MARKET_GONE_RETRY // 3600)
+                return []
+            raise
 
     # --- Gift (справочные данные) ---
     def get_collections(self):
