@@ -39,6 +39,7 @@ TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 ALLOWED_CHAT_IDS = {int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
 DEFAULT_CYCLE_SECONDS = int(os.environ.get("CYCLE_SECONDS", 3600))  # используется, только если интервал ещё ни разу не меняли через /setinterval
 MIN_INTERVAL_MINUTES = 1
+REVIEW_REPORT_EVERY_H = 24  # отчёт о плановом пересмотре состава — не чаще раза в столько часов
 # Сколько команда ждёт освобождения цикла, прежде чем сдаться. Пересмотр всех
 # моделей идёт минутами на аккаунт, а плановый цикл стартует через 10 секунд
 # после запуска процесса — без ожидания почти каждое нажатие после деплоя
@@ -2056,6 +2057,22 @@ async def scheduled_cycle(context: ContextTypes.DEFAULT_TYPE):
                  "отчёт не отправляю, он доступен по /models",
                  ", ".join(a.name for a in refreshed))
         return
+
+    # Пересмотр может идти хоть каждые 6 часов, а отчёт о нём нужен раз в сутки.
+    # Аккаунты, пересмотренные между отчётами, копятся и попадают в ближайший
+    # отчёт с последним состоянием; время отправки хранится в Upstash, чтобы
+    # деплой не сбрасывал отсчёт.
+    pending = context.bot_data.setdefault("review_report_pending", {})
+    for acc in refreshed:
+        pending[acc.name] = acc
+    last_sent = float(load_global_settings().get("review_report_ts") or 0)
+    if time.time() - last_sent < REVIEW_REPORT_EVERY_H * 3600:
+        log.info("состав пересмотрен (%s), отчёт отложен до суточного",
+                 ", ".join(a.name for a in refreshed))
+        return
+    refreshed = [a for a in accounts.values() if a.name in pending]
+    pending.clear()
+    save_global_settings({"review_report_ts": time.time()})
     for chat_id in ALLOWED_CHAT_IDS:
         try:
             await context.bot.send_message(
