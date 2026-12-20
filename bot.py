@@ -33,6 +33,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# httpx пишет каждый запрос к Telegram вместе с URL, а в URL — токен бота: в журнале он лежал
+# открытым текстом каждые 10 секунд. Ошибки httpx (WARNING и выше) по-прежнему видны.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
