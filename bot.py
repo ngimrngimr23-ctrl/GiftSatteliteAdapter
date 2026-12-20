@@ -2122,7 +2122,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
 def start_health_server():
     """Render (Web Service) и UptimeRobot дергают этот порт, чтобы сервис не засыпал."""
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    try:
+        server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    except OSError as e:
+        # На VPS этот сервер не нужен (его пингуют только Render и UptimeRobot), а порт может
+        # занять соседний бот. Без health-сервера бот работает как обычно — падать из-за него нельзя.
+        log.warning("Health-check сервер не поднят (порт %d: %s) — бот работает без него", port, e)
+        return
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     log.info("Health-check сервер слушает порт %d", port)
