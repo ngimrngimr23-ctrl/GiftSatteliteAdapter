@@ -20,7 +20,7 @@ from state import (AccountState, load_persisted, save_persisted, load_global_set
                    load_watch_levels, save_watch_levels,
                    load_colors, save_colors, load_premium, save_premium,
                    save_scan_baseline)
-from updater import run_cycle, fetch_sales_for
+from updater import run_cycle, fetch_sales_for, models_due
 import monochrome
 import colors
 import premium
@@ -2051,20 +2051,45 @@ async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Интервал проверки цен изменён: теперь каждые {minutes:g} мин.")
 
 
+async def _send_alerts(bot, accounts):
+    """Предупреждения из цикла (ордер не обновляется и почему) — одним сообщением."""
+    texts = []
+    for acc in accounts:
+        texts.extend(acc.alerts)
+        acc.alerts.clear()
+    if not texts or not ALLOWED_CHAT_IDS:
+        return
+    text = "\n\n".join(texts)
+    for chat_id in ALLOWED_CHAT_IDS:
+        try:
+            for i in range(0, len(text), 4000):
+                await bot.send_message(chat_id=chat_id, text=text[i:i + 4000])
+        except Exception as e:
+            log.warning("не смог отправить предупреждение в чат %s: %s", chat_id, e)
+
+
 async def scheduled_cycle(context: ContextTypes.DEFAULT_TYPE):
     accounts = context.job.data["accounts"]
-    # Пересмотр моделей идёт раз в models_interval_h и попадает не в каждый
-    # цикл. Ловим его по last_models_ts: если отметка сдвинулась, состав
+    active = [acc for acc in accounts.values() if not acc.paused]
+    # Сначала цены у ВСЕХ аккаунтов (минута-две), и только потом пересмотр состава —
+    # одного аккаунта за запуск, самого давнего. Раньше пересмотр шёл внутри цикла
+    # каждого аккаунта: у acc1 он занимал 20 минут, на пять аккаунтов — час-полтора,
+    # и всё это время цены acc2–acc5 стояли, а плановые запуски пропускались целиком.
+    for acc in active:
+        await asyncio.to_thread(run_cycle, acc, False, 0.0, False)
+
+    # Пересмотр ловим по last_models_ts: если отметка сдвинулась, состав
     # пересматривали — и отчёт нужно прислать, не дожидаясь ручного /models.
     refreshed = []
-    for acc in accounts.values():
-        if acc.paused:
-            continue
+    due = [acc for acc in active if models_due(acc)]
+    if due:
+        acc = min(due, key=lambda a: a.last_models_ts or 0)
         before = acc.last_models_ts
         await asyncio.to_thread(run_cycle, acc)
         if acc.last_models_ts != before:
             refreshed.append(acc)
 
+    await _send_alerts(context.bot, active)
     if not refreshed:
         return
     save_persisted(accounts)

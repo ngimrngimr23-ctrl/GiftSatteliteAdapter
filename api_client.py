@@ -67,7 +67,9 @@ class ApiError(Exception):
 
 
 class GiftApiClient:
-    def __init__(self, token: str, base_url: str = BASE_URL, min_interval: float = 0.55):
+    # 0.55 c упиралась в лимит: пауза росла до 0.63, через 2 минуты сползала обратно и снова
+    # ловила 429 — пила из 13 отказов за 20 минут. 0.62 — темп, который сервис держит.
+    def __init__(self, token: str, base_url: str = BASE_URL, min_interval: float = 0.62):
         self.token = token
         self.base_url = base_url.rstrip("/")
         self.min_interval = min_interval  # пауза между запросами, чтобы не упираться в rate limit
@@ -146,8 +148,8 @@ class GiftApiClient:
                         f", Retry-After={retry_after}" if retry_after else "",
                         f", ответ: {body}" if body else "")
             if retry_after:
-                try:  # сервис сам сказал, сколько ждать — слушаемся его
-                    delay = max(delay, float(retry_after))
+                try:  # сервис сам сказал, сколько ждать — слушаемся его, а не ждём свои 2+ с
+                    delay = float(retry_after) + 0.2
                 except ValueError:
                     pass
             time.sleep(delay)
@@ -155,7 +157,12 @@ class GiftApiClient:
         if resp.status_code >= 400:
             # логируем тело запроса, которое вызвало ошибку — помогает найти,
             # какое поле не проходит валидацию на бэкенде
-            log.error("Request body that failed (%s %s): %s", method, path, kwargs.get("json"))
+            body = kwargs.get("json")
+            if body is not None:
+                # без длинных списков моделей: в журнале они занимали экран на каждый отказ
+                short = {k: (f"<{len(v)} шт.>" if isinstance(v, list) and len(v) > 5 else v)
+                         for k, v in body.items()} if isinstance(body, dict) else body
+                log.warning("Тело отклонённого запроса (%s %s): %s", method, path, short)
             raise ApiError(f"{method} {path} -> {resp.status_code}: {_short_error(resp)}")
 
         if resp.status_code == 204 or not resp.content:

@@ -433,7 +433,34 @@ def _select_models(client, sub: dict, floor: float, model_floors: dict, account,
     }
 
 
-def run_cycle(account, force_models: bool = False, wait_seconds: float = 0.0) -> bool:
+ALERT_REPEAT_H = 24  # одно и то же предупреждение — не чаще раза в столько часов
+BALANCE_ERR = "Баланс недостаточен"
+QUANTITY_ERR = "кол-во должно быть больше 0"
+
+
+def _alert(account, key: str, text: str, now: float):
+    """Предупредить владельца один раз (повтор — через ALERT_REPEAT_H, пока проблема не ушла)."""
+    last = account.alerted.get(key)
+    if last is None or now - last >= ALERT_REPEAT_H * 3600:
+        account.alerted[key] = now
+        account.alerts.append(text)
+
+
+def _account_balance(client):
+    """Баланс TON владельца токена или None, если узнать не удалось (тогда проверку не делаем)."""
+    try:
+        value = (client.get_me() or {}).get("tonBalance")
+        return float(value) if value is not None else None
+    except (ApiError, TypeError, ValueError):
+        return None
+
+
+def models_due(account, now: float | None = None) -> bool:
+    """Пора ли пересматривать состав моделей этого аккаунта (для планировщика в боте)."""
+    return _models_due(account, time.time() if now is None else now, False)
+
+
+def run_cycle(account, force_models: bool = False, wait_seconds: float = 0.0, models: bool = True) -> bool:
     """
     account: state.AccountState. Синхронная функция — вызывать через asyncio.to_thread из бота.
 
@@ -441,6 +468,7 @@ def run_cycle(account, force_models: bool = False, wait_seconds: float = 0.0) ->
     (быстро), а состав моделей — раз в models_interval_h или по force_models.
     Возвращает False, если цикл пропущен, потому что предыдущий ещё не закончился.
     wait_seconds > 0 — столько ждать освобождения вместо немедленного отказа.
+    models=False — только цены, без пересмотра состава, даже если он по сроку пора.
     """
     # Плановый запуск при занятой блокировке просто пропускаем — он всё равно
     # повторится по расписанию. А вот команда от человека ждёт: цикл теперь идёт
@@ -454,7 +482,7 @@ def run_cycle(account, force_models: bool = False, wait_seconds: float = 0.0) ->
         log.warning("[%s] предыдущий цикл ещё идёт — пропускаю запуск", account.name)
         return False
     try:
-        _run_cycle_locked(account, force_models)
+        _run_cycle_locked(account, force_models, models)
     finally:
         _CYCLE_LOCK.release()
     return True
@@ -494,11 +522,18 @@ def _push_subscription(client, sub: dict, account, new_price: float, new_models=
         if new_models is not None and "модел" in str(e).lower():
             preview = ", ".join(new_models[:15]) + (f" … ещё {len(new_models) - 15}" if len(new_models) > 15 else "")
             extra = f" | отправлено моделей: {len(new_models)}: {preview}"
-        account.record_error(f"[{sub.get('subscriptionName', sub['_id'])}] update_subscription: {e}{extra}")
+        name = sub.get('subscriptionName', sub['_id'])
+        account.record_error(f"[{name}] update_subscription: {e}{extra}")
+        # баланс не узнали заранее или условие у сервиса другое — всё равно сказать владельцу
+        for marker, kind in ((BALANCE_ERR, "bal"), (QUANTITY_ERR, "qty")):
+            if marker in str(e):
+                _alert(account, f"{kind}put:{sub['_id']}",
+                       f"⚠️ [{account.name}] {name}: сервис не принял обновление ордера — «{marker}». "
+                       f"Ордер стоит как был.", time.time())
         return False
 
 
-def _run_cycle_locked(account, force_models: bool):
+def _run_cycle_locked(account, force_models: bool, models: bool = True):
     now = time.time()
     account.last_run_ts = now
     account.errors.clear()  # буфер /errors отражает только текущий цикл, а не всю историю
@@ -518,6 +553,12 @@ def _run_cycle_locked(account, force_models: bool):
         account.last_requests = client.request_count
         return
 
+    # Ордера, которые сервис сейчас всё равно не примет: их не дёргаем ни ценой, ни составом,
+    # а владелец получает одно предупреждение. Раньше такие PUT падали каждый цикл молча.
+    balance = _account_balance(client)
+    blocked = set()
+    alive_keys = set()
+
     # --- Фаза 1: цены. Быстрая, идёт каждый цикл, 3 запроса на подписку. ---
     scans = {}
     for sub in subs:
@@ -525,6 +566,16 @@ def _run_cycle_locked(account, force_models: bool):
             continue
 
         name = sub.get("subscriptionName", sub["_id"])
+        quantity = sub.get("portalsAutobuyQuantity")
+        if quantity is not None and quantity <= 0:
+            key = f"qty:{sub['_id']}"
+            alive_keys.add(key)
+            _alert(account, key,
+                   f"⚠️ [{account.name}] {name}: в ордере количество для автопокупки 0 — он ничего "
+                   f"не покупает, и сервис не принимает его обновления. Бот его не трогает, пока "
+                   f"не поставишь количество больше 0 (или удали ордер).", now)
+            skipped += 1
+            continue
         floor, model_floors = _scan_collection(client, sub, account)
         if floor is None:
             log.info("[%s/%s] нет активных листингов под фильтр — пропуск", account.name, name)
@@ -538,6 +589,17 @@ def _run_cycle_locked(account, force_models: bool):
         old_price = sub.get("portalsAutobuyMaxPrice")
         scans[sub["_id"]] = (sub, floor, model_floors, new_price)
 
+        if balance is not None and new_price > balance:
+            key = f"bal:{sub['_id']}"
+            alive_keys.add(key)
+            blocked.add(sub["_id"])
+            _alert(account, key,
+                   f"⚠️ [{account.name}] {name}: новая цена ордера {new_price:g} TON больше баланса "
+                   f"{balance:g} TON — сервис её не примет, ордер стоит со старой ценой "
+                   f"{old_price} TON, состав тоже не пересматривается. Пополни баланс или убери ордер.",
+                   now)
+            skipped += 1
+            continue
         if old_price is not None and abs(new_price - old_price) < MIN_DELTA:
             skipped += 1
             continue
@@ -547,14 +609,20 @@ def _run_cycle_locked(account, force_models: bool):
                      account.name, name, "фон" if is_fon else "модель",
                      old_price, new_price, floor, markup_pct)
 
+    # проблема ушла (пополнили баланс, поставили количество) — при повторе снова предупредим
+    for key in [k for k in account.alerted if k.split(":", 1)[0] in ("qty", "bal") and k not in alive_keys]:
+        account.alerted.pop(key, None)
+
     # --- Фаза 2: состав моделей. Медленная, идёт раз в models_interval_h. ---
-    if _models_due(account, now, force_models):
+    if models and _models_due(account, now, force_models):
         account.last_models = {}
         picked_total = 0
         log.info("[%s] пересматриваю состав моделей (режим %s)", account.name, account.models_mode)
         for sub, floor, model_floors, new_price in scans.values():
             if _is_fon_order(sub):
                 continue  # фоны не трогаем: их листинги отфильтрованы по backdropNames
+            if sub["_id"] in blocked:
+                continue  # сервис этот ордер сейчас не примет — сотня запросов на отбор впустую
             name = sub.get("subscriptionName", sub["_id"])
             errors_before = account.error_count
             report = _select_models(client, sub, floor, model_floors, account, now, new_price)

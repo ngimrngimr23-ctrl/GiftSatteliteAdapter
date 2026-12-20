@@ -85,6 +85,11 @@ class AccountState:
     original_models: dict = field(default_factory=dict)  # {sub_id: [модели]} до первой перезаписи ботом
     errors: deque = field(default_factory=lambda: deque(maxlen=MAX_ERRORS))
     error_count: int = 0  # сквозной счётчик за жизнь процесса, не персистится
+    # Предупреждения для владельца (ордер не обновляется и почему). Цикл кладёт сюда текст,
+    # бот отправляет его в чат и очищает список. alerted: {ключ: когда предупредили} —
+    # чтобы одно и то же не приходило каждые полчаса. Не персистится.
+    alerts: list = field(default_factory=list)
+    alerted: dict = field(default_factory=dict)
 
     def record_error(self, message: str):
         self.errors.append((time.time(), message))
