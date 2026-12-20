@@ -1,0 +1,6 @@
+[Unit]
+Description=GiftSatteliteAdapter: pull main from GitHub, restart bot on change
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/gifts/deploy/update.sh

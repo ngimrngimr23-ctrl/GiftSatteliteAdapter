@@ -40,6 +40,20 @@ ALLOWED_CHAT_IDS = {int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").split
 DEFAULT_CYCLE_SECONDS = int(os.environ.get("CYCLE_SECONDS", 3600))  # используется, только если интервал ещё ни разу не меняли через /setinterval
 MIN_INTERVAL_MINUTES = 1
 REVIEW_REPORT_EVERY_H = 24  # отчёт о плановом пересмотре состава — не чаще раза в столько часов
+
+
+def _git_commit() -> str:
+    """Коммит, с которого запущен процесс, — на VPS код лежит git-копией (на Render его даёт RENDER_GIT_COMMIT).
+    Читается один раз при старте: обновление кода на сервере всегда сопровождается перезапуском."""
+    try:
+        import subprocess
+        return subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
+
+_GIT_COMMIT = _git_commit()
 # Сколько команда ждёт освобождения цикла, прежде чем сдаться. Пересмотр всех
 # моделей идёт минутами на аккаунт, а плановый цикл стартует через 10 секунд
 # после запуска процесса — без ожидания почти каждое нажатие после деплоя
@@ -1529,8 +1543,8 @@ async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     if not authorized(update):
         return
-    commit = os.environ.get("RENDER_GIT_COMMIT") or ""
-    branch = os.environ.get("RENDER_GIT_BRANCH") or ""
+    commit = os.environ.get("RENDER_GIT_COMMIT") or _GIT_COMMIT
+    branch = os.environ.get("RENDER_GIT_BRANCH") or ("main" if _GIT_COMMIT else "")
     started = context.bot_data.get("started_at")
     uptime = ""
     if started:
@@ -1541,8 +1555,8 @@ async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (f"Коммит: {commit[:7] or 'неизвестен'}"
          + (f"\nВетка: {branch}" if branch else "")
          + uptime
-         + ("\n\nRENDER_GIT_COMMIT не задан — значит запущено не деплоем Render "
-            "или переменная выключена в настройках сервиса." if not commit else ""))
+         + ("\n\nRENDER_GIT_COMMIT не задан, и git-копии рядом нет — "
+            "не понять, какой код запущен." if not commit else ""))
     )
 
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=GiftSatteliteAdapter Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gifts
+WorkingDirectory=/opt/gifts
+EnvironmentFile=/opt/gifts/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/gifts/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
