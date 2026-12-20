@@ -88,6 +88,13 @@ for r in pages(f"/services/{svc['id']}/env-vars"):
 for k in ("PYTHON_VERSION", "PORT"):  # настройки Render; порт ниже ставится свой
     out.pop(k, None)
 for k, v in out.items():
+    # systemd не превращает \n обратно в перенос строки, поэтому JSON (ACCOUNTS_JSON бывает
+    # записан в несколько строк) кладём одной строкой — переносы в нём только пробелы
+    try:
+        if v.lstrip()[:1] in "[{":
+            v = json.dumps(json.loads(v), ensure_ascii=False, separators=(",", ":"))
+    except ValueError:
+        pass
     v = v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     print(f'{k}="{v}"')
 print(f"  перенесено переменных: {len(out)} ({', '.join(sorted(out))})", file=sys.stderr)
