@@ -136,6 +136,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/menu — интерактивное меню (всё то же самое, но кнопками)\n"
         "\n"
         "/status — сводка по аккаунтам\n"
+        "/balance — сколько TON на gift-satellite по аккаунтам и всего\n"
         "/errors — сводка ошибок\n"
         "/subs — активные автобай-подписки\n"
         "/setmarkup <%> — наценка над floor для заказов на модели\n"
@@ -1535,6 +1536,30 @@ async def _send_colors_file(update: Update, base: dict):
         await update.message.reply_text(note)
 
 
+async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/balance — сколько TON лежит на gift-satellite: по каждому аккаунту и всего."""
+    if not authorized(update):
+        return
+    accounts = context.bot_data["accounts"]
+    if not accounts:
+        await update.message.reply_text("Нет ни одного аккаунта")
+        return
+    lines, total, failed = [], 0.0, 0
+    for acc in accounts.values():
+        try:
+            me = await asyncio.to_thread(acc.client.get_me) or {}
+            value = float(me.get("tonBalance"))
+        except Exception as e:
+            failed += 1
+            lines.append(f"{acc.name}: не узнал ({str(e)[:80]})")
+            continue
+        total += value
+        lines.append(f"{acc.name}: {value:,.2f} TON".replace(",", " "))
+    lines.append(f"\nВсего: {total:,.2f} TON".replace(",", " ")
+                 + (f" (без {failed} акк., по ним ошибка)" if failed else ""))
+    await update.message.reply_text("💰 Баланс на gift-satellite\n\n" + "\n".join(lines))
+
+
 async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /version — какой коммит сейчас работает.
@@ -2167,6 +2192,7 @@ def start_health_server():
 BOT_COMMANDS = [
     ("menu", "Интерактивное меню на кнопках"),
     ("status", "Сводка по аккаунтам"),
+    ("balance", "Сколько TON на всех аккаунтах"),
     ("errors", "Сводка ошибок"),
     ("subs", "Активные автобай-подписки"),
     ("setmarkup", "Наценка над floor для заказов на модели"),
@@ -2254,6 +2280,7 @@ def main():
     app.add_handler(CommandHandler("menu", menu.cmd_menu))
     app.add_handler(CallbackQueryHandler(menu.on_callback, pattern=r"^mn\|"))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("errors", cmd_errors))
     app.add_handler(CommandHandler("subs", cmd_subs))
     app.add_handler(CommandHandler("setmarkup", cmd_setmarkup))
