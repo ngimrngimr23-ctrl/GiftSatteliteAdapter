@@ -357,6 +357,44 @@ def fetch_sales_for(client, collection: str, model: str, depth: int, account) ->
         return []
 
 
+MISSED_DAYS = 7      # за сколько дней перечислять сделки поштучно
+MISSED_MARGIN = 1.05  # с запасом: цена ордера в день сделки могла быть чуть другой
+
+
+def _log_missed(account, sub: dict, models, buy_price: float, now: float):
+    """
+    Диагностика «почему нет покупок»: какие сделки по моделям ордера прошли по цене,
+    которую ордер готов был заплатить, когда и на каком маркете. Берёт уже скачанную
+    историю из кеша — ни одного нового запроса, на отбор и ордера не влияет.
+    """
+    name = sub.get("subscriptionName", sub["_id"])
+    collection = sub["collectionName"]
+    markets, deals = {}, []
+    for model in models:
+        cached = _HISTORY_CACHE.get((collection, model))
+        for sale in (cached[1] if cached else []):
+            price, ts = sale.get("normalizedPrice"), parse_sold_at(sale.get("soldAt"))
+            if price is None or ts is None:
+                continue
+            market = str(sale.get("market") or "?").strip().lower()
+            row = markets.setdefault(market, [0, 0, ts, ts])
+            row[0] += 1
+            row[1] += price <= buy_price
+            row[2], row[3] = min(row[2], ts), max(row[3], ts)
+            if now - ts <= MISSED_DAYS * 86400 and price <= buy_price * MISSED_MARGIN:
+                deals.append((ts, market, model, price, sale.get("price"), sale.get("backdropName")))
+
+    def stamp(ts):
+        return time.strftime("%m-%d %H:%M", time.gmtime(ts))
+
+    for market, (n, cheap, first, last) in sorted(markets.items()):
+        log.info("МАРКЕТ [%s/%s] %s: сделок %d, не дороже %.2f: %d, период %s..%s",
+                 account.name, name, market, n, buy_price, cheap, stamp(first), stamp(last))
+    for ts, market, model, price, raw, backdrop in sorted(deals, key=lambda d: d[0]):
+        log.info("УПУЩЕНО [%s/%s] %s | %s | %s | %.2f (raw %s) | фон %s | ордер %.2f",
+                 account.name, name, stamp(ts), market, model, price, raw, backdrop, buy_price)
+
+
 def _select_models(client, sub: dict, floor: float, model_floors: dict, account, now: float,
                    buy_price: float | None = None) -> dict:
     """
@@ -627,6 +665,10 @@ def _run_cycle_locked(account, force_models: bool, models: bool = True):
             errors_before = account.error_count
             report = _select_models(client, sub, floor, model_floors, account, now, new_price)
             report["errors"] = account.error_count - errors_before
+            try:
+                _log_missed(account, sub, sub.get("modelNames") or [], new_price, now)
+            except Exception as e:  # диагностика не должна срывать пересмотр
+                log.warning("[%s/%s] диагностика упущенных сделок: %s", account.name, name, e)
             report["applied"] = False
             report["collection"] = sub.get("collectionName")
             # что именно изменится в заказе по сравнению с тем, что там стоит сейчас
